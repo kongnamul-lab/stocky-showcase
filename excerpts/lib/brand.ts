@@ -1,16 +1,28 @@
 import { DEFAULT_CURRENCY, isCurrency, type Currency } from './currency.ts';
 import type { Db } from './db.ts';
 import { DomainError } from './domain.ts';
+import { featureGate } from './features.ts';
 
-export function getCurrency(db: Db, tenantId: number): Currency {
-  const r = db.prepare('SELECT currency FROM tenants WHERE id = ?').get(tenantId) as { currency: string } | undefined;
+export async function getCurrency(db: Db, tenantId: number): Promise<Currency> {
+  const r = await db.prepare('SELECT currency FROM tenants WHERE id = ?').get(tenantId) as { currency: string } | undefined;
   return r && isCurrency(r.currency) ? r.currency : DEFAULT_CURRENCY;
 }
 
 /** Changes how every amount of the brand is labelled. Amounts are NOT converted. */
-export function setCurrency(db: Db, tenantId: number, currency: string): void {
+export async function setCurrency(db: Db, tenantId: number, currency: string): Promise<void> {
   if (!isCurrency(currency)) return;
-  db.prepare('UPDATE tenants SET currency = ? WHERE id = ?').run(currency, tenantId);
+  await db.prepare('UPDATE tenants SET currency = ? WHERE id = ?').run(currency, tenantId);
+}
+
+/** Renames the brand (side menu, brand list, PDFs, mails). Returns the old and new name; spaces are tidied, 1–80 characters. */
+export async function renameBrand(db: Db, tenantId: number, raw: string): Promise<{ from: string; to: string }> {
+  const name = raw.replace(/\s+/g, ' ').trim();
+  if (!name) throw new DomainError('BRAND_REQUIRED');
+  if ([...name].length > 80) throw new DomainError('BRAND_TOO_LONG');
+  const r = await db.prepare('SELECT name FROM tenants WHERE id = ?').get(tenantId) as { name: string } | undefined;
+  if (!r) throw new DomainError('BRAND_NOT_FOUND');
+  if (r.name !== name) await db.prepare('UPDATE tenants SET name = ? WHERE id = ?').run(name, tenantId);
+  return { from: r.name, to: name };
 }
 
 /** Logo files: PNG (transparent background is best) or JPG, at most 1 MB, at least 40 px high. */
@@ -36,28 +48,24 @@ export function imageSize(b: Uint8Array): { mime: 'image/png' | 'image/jpeg'; wi
   return null;
 }
 
-export function getLogo(db: Db, tenantId: number): Logo | null {
-  const r = db.prepare('SELECT logo, logo_mime, logo_ver FROM tenants WHERE id = ?').get(tenantId) as { logo: Uint8Array | null; logo_mime: string; logo_ver: number } | undefined;
-  if (!r?.logo || !r.logo.length) return null;
-  const sz = imageSize(r.logo);
-  if (!sz) return null;
-  return { bytes: r.logo, mime: sz.mime, ver: r.logo_ver, width: sz.width, height: sz.height };
+/** Version number for cache busting (0 = no logo, or the plan does not include it). */
+export async function logoVersion(db: Db, tenantId: number): Promise<number> {
+  return await featureGate(db, tenantId, 'logo') === 'on' ? await storedVersion(db, tenantId) : 0;
 }
-/** Version number for cache busting (0 = no logo). */
-export function logoVersion(db: Db, tenantId: number): number {
-  const r = db.prepare("SELECT CASE WHEN logo IS NULL OR length(logo) = 0 THEN 0 ELSE logo_ver END AS v FROM tenants WHERE id = ?").get(tenantId) as { v: number } | undefined;
+async function storedVersion(db: Db, tenantId: number): Promise<number> {
+  const r = await db.prepare("SELECT CASE WHEN logo IS NULL OR length(logo) = 0 THEN 0 ELSE logo_ver END AS v FROM tenants WHERE id = ?").get(tenantId) as { v: number } | undefined;
   return r?.v ?? 0;
 }
 
-export function setLogo(db: Db, tenantId: number, bytes: Uint8Array): number {
+export async function setLogo(db: Db, tenantId: number, bytes: Uint8Array): Promise<number> {
   if (!bytes.length) throw new DomainError('IMAGE_EMPTY');
   if (bytes.length > LOGO_MAX_BYTES) throw new DomainError('LOGO_TOO_LARGE');
   const sz = imageSize(bytes);
   if (!sz) throw new DomainError('LOGO_TYPE');
   if (sz.height < LOGO_MIN_H || sz.width < LOGO_MIN_H) throw new DomainError('LOGO_TOO_SMALL');
-  db.prepare('UPDATE tenants SET logo = ?, logo_mime = ?, logo_ver = logo_ver + 1 WHERE id = ?').run(bytes, sz.mime, tenantId);
-  return logoVersion(db, tenantId);
+  await db.prepare('UPDATE tenants SET logo = ?, logo_mime = ?, logo_ver = logo_ver + 1 WHERE id = ?').run(bytes, sz.mime, tenantId);
+  return await storedVersion(db, tenantId);
 }
-export function removeLogo(db: Db, tenantId: number): void {
-  db.prepare("UPDATE tenants SET logo = NULL, logo_mime = '', logo_ver = logo_ver + 1 WHERE id = ?").run(tenantId);
+export async function removeLogo(db: Db, tenantId: number): Promise<void> {
+  await db.prepare("UPDATE tenants SET logo = NULL, logo_mime = '', logo_ver = logo_ver + 1 WHERE id = ?").run(tenantId);
 }

@@ -55,25 +55,25 @@ export function imageSize(b: Uint8Array): [number, number] {
 
 const cleanAlt = (s: string) => s.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 120);
 
-export function saveMailImage(db: Db, tenantId: number, bytes: Uint8Array, alt: string, by: string): MailImage {
+export async function saveMailImage(db: Db, tenantId: number, bytes: Uint8Array, alt: string, by: string): Promise<MailImage> {
   if (bytes.length === 0) throw new DomainError('IMAGE_EMPTY');
   if (bytes.length > MAX_IMAGE_BYTES) throw new DomainError('IMAGE_TOO_LARGE');
   const mime = sniffImage(bytes);
   if (!mime) throw new DomainError('IMAGE_TYPE');
-  const id = Number(db.prepare('INSERT INTO mail_images (tenant_id, mime, bytes, alt, created_by) VALUES (?, ?, ?, ?, ?)').run(tenantId, mime, bytes, cleanAlt(alt), by).lastInsertRowid);
+  const id = Number((await db.prepare('INSERT INTO mail_images (tenant_id, mime, bytes, alt, created_by) VALUES (?, ?, ?, ?, ?)').run(tenantId, mime, bytes, cleanAlt(alt), by)).lastInsertRowid);
   const [width, height] = imageSize(bytes);
   return { id, mime, alt: cleanAlt(alt), size: bytes.length, width, height };
 }
 
-export function getMailImage(db: Db, tenantId: number, id: number): MailImageData | null {
-  const r = db.prepare('SELECT id, mime, alt, bytes FROM mail_images WHERE id = ? AND tenant_id = ?').get(id, tenantId) as { id: number; mime: string; alt: string; bytes: Uint8Array } | undefined;
+export async function getMailImage(db: Db, tenantId: number, id: number): Promise<MailImageData | null> {
+  const r = await db.prepare('SELECT id, mime, alt, bytes FROM mail_images WHERE id = ? AND tenant_id = ?').get(id, tenantId) as { id: number; mime: string; alt: string; bytes: Uint8Array } | undefined;
   if (!r) return null;
   const [width, height] = imageSize(r.bytes);
   return { id: r.id, mime: r.mime, alt: r.alt, bytes: r.bytes, size: r.bytes.length, width, height };
 }
 
-export function setMailImageAlt(db: Db, tenantId: number, id: number, alt: string): void {
-  const r = db.prepare('UPDATE mail_images SET alt = ? WHERE id = ? AND tenant_id = ?').run(cleanAlt(alt), id, tenantId);
+export async function setMailImageAlt(db: Db, tenantId: number, id: number, alt: string): Promise<void> {
+  const r = await db.prepare('UPDATE mail_images SET alt = ? WHERE id = ? AND tenant_id = ?').run(cleanAlt(alt), id, tenantId);
   if (!r.changes) throw new DomainError('IMAGE_NOT_FOUND');
 }
 
@@ -84,11 +84,11 @@ export function imageIdsIn(body: string): number[] {
 }
 
 /** The pictures of this brand that the body uses. Unknown ids (or another brand's) are simply left out. */
-export function imagesFor(db: Db, tenantId: number, body: string): Map<number, MailImageData> {
+export async function imagesFor(db: Db, tenantId: number, body: string): Promise<Map<number, MailImageData>> {
   const out = new Map<number, MailImageData>();
   const ids = imageIdsIn(body);
   if (ids.length > MAX_IMAGES_PER_MAIL) throw new DomainError('TOO_MANY_IMAGES');
-  for (const id of ids) { const im = getMailImage(db, tenantId, id); if (im) out.set(id, im); }
+  for (const id of ids) { const im = await getMailImage(db, tenantId, id); if (im) out.set(id, im); }
   if ([...out.values()].reduce((s, i) => s + i.size, 0) > MAX_MAIL_IMAGE_BYTES) throw new DomainError('IMAGES_TOO_LARGE');
   return out;
 }

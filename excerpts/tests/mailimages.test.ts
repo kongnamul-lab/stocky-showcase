@@ -7,30 +7,32 @@ import { renderMail, sendCampaign } from '../src/lib/marketing.ts';
 const T = 1;
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
 const JPG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
-const code = (fn: () => unknown) => { try { fn(); return 'no-error'; } catch (e) { return (e as { code?: string }).code ?? String(e); } };
+const code = async (fn: () => Promise<unknown>) => { try { await fn(); return 'no-error'; } catch (e) { return (e as { code?: string }).code ?? String(e); } };
 
-test('images: type comes from the bytes, not the name', () => {
+test('images: type comes from the bytes, not the name', async () => {
   assert.equal(sniffImage(PNG), 'image/png');
   assert.equal(sniffImage(JPG), 'image/jpeg');
   assert.equal(sniffImage(new TextEncoder().encode('<svg onload=alert(1)>')), null);
-  const db = openDb(':memory:', { seed: true });
-  assert.equal(code(() => saveMailImage(db, T, new TextEncoder().encode('<html>'), 'x', 'me')), 'IMAGE_TYPE');
-  assert.equal(code(() => saveMailImage(db, T, new Uint8Array(11 * 1024 * 1024).fill(0xff), 'x', 'me')), 'IMAGE_TOO_LARGE');
+  const db = await openDb(':memory:', { seed: true });
+  assert.equal(await code(async () => await saveMailImage(db, T, new TextEncoder().encode('<html>'), 'x', 'me')), 'IMAGE_TYPE');
+  assert.equal(await code(async () => await saveMailImage(db, T, new Uint8Array(11 * 1024 * 1024).fill(0xff), 'x', 'me')), 'IMAGE_TOO_LARGE');
 });
 
-test('images: a mail only uses its own brand’s pictures, at most 5', () => {
-  const db = openDb(':memory:', { seed: true });
-  const a = saveMailImage(db, T, PNG, 'burger', 'me');
-  db.prepare("INSERT INTO tenants (id, name) VALUES (99, 'Other')").run();
-  const other = saveMailImage(db, 99, JPG, 'x', 'me');
+test('images: a mail only uses its own brand’s pictures, at most 5', async () => {
+  const db = await openDb(':memory:', { seed: true });
+  const a = await saveMailImage(db, T, PNG, 'burger', 'me');
+  await db.prepare("INSERT INTO tenants (id, name) VALUES (99, 'Other')").run();
+  const other = await saveMailImage(db, 99, JPG, 'x', 'me');
   const body = `hi\n{image:${a.id}}\n{image:${other.id}}\n{image:${a.id}}`;
   assert.deepEqual(imageIdsIn(body), [a.id, other.id]);
-  assert.deepEqual([...imagesFor(db, T, body).keys()], [a.id]);
-  const six = Array.from({ length: 6 }, () => `{image:${saveMailImage(db, T, PNG, '', 'me').id}}`).join('\n');
-  assert.equal(code(() => imagesFor(db, T, six)), 'TOO_MANY_IMAGES');
-  setMailImageAlt(db, T, a.id, ' new\nalt ');
-  assert.equal(imagesFor(db, T, `{image:${a.id}}`).get(a.id)!.alt, 'new alt');
-  assert.equal(code(() => setMailImageAlt(db, T, other.id, 'x')), 'IMAGE_NOT_FOUND');
+  assert.deepEqual([...(await imagesFor(db, T, body)).keys()], [a.id]);
+  const parts: string[] = [];
+  for (let i = 0; i < 6; i++) parts.push(`{image:${(await saveMailImage(db, T, PNG, '', 'me')).id}}`);
+  const six = parts.join('\n');
+  assert.equal(await code(async () => await imagesFor(db, T, six)), 'TOO_MANY_IMAGES');
+  await setMailImageAlt(db, T, a.id, ' new\nalt ');
+  assert.equal((await imagesFor(db, T, `{image:${a.id}}`)).get(a.id)!.alt, 'new alt');
+  assert.equal(await code(async () => await setMailImageAlt(db, T, other.id, 'x')), 'IMAGE_NOT_FOUND');
 });
 
 test('render: pictures inline by cid, alt is escaped, typed HTML stays text', () => {
@@ -44,16 +46,19 @@ test('render: pictures inline by cid, alt is escaped, typed HTML stays text', ()
   assert.match(p.html, /src="\/api\/marketing\/images\/7"/);
 });
 
-test('send: a test goes to the address typed, and a bad address is refused', async () => {
-  const db = openDb(':memory:', { seed: true });
-  const im = saveMailImage(db, T, PNG, 'p', 'me');
-  const base = { tenantId: T, brand: 'B', subject: 's', body: `x\n{image:${im.id}}`, minVisits: 0, createdBy: 'me', baseUrl: 'http://x' };
-  const r = await sendCampaign(db, { ...base, testTo: 'boss@shop.com' });
+test('send: a test goes to the sender or the brand team only, and a bad address is refused', async () => {
+  const db = await openDb(':memory:', { seed: true });
+  const im = await saveMailImage(db, T, PNG, 'p', 'me');
+  const base = { tenantId: T, brand: 'B', subject: 's', body: `x\n{image:${im.id}}`, minVisits: 0, createdBy: 'boss@shop.com', baseUrl: 'http://x' };
+  const r = await sendCampaign(db, { ...base, testTo: 'Boss@Shop.com' });
   assert.equal(r.test, true); assert.equal(r.sent, 1);
+  const team = (await db.prepare('SELECT u.email e FROM users u JOIN memberships m ON m.user_id = u.id WHERE m.tenant_id = ? LIMIT 1').get(T)) as { e: string };
+  assert.equal((await sendCampaign(db, { ...base, testTo: team.e })).sent, 1);
+  await assert.rejects(sendCampaign(db, { ...base, testTo: 'stranger@else.com' }), (e: { code?: string }) => e.code === 'TEST_TO_NOT_TEAM');
   await assert.rejects(sendCampaign(db, { ...base, testTo: 'not-an-address' }), (e: { code?: string }) => e.code === 'BAD_EMAIL');
 });
 
-test('images: kept as uploaded, with their own size read from the file', () => {
+test('images: kept as uploaded, with their own size read from the file', async () => {
   const png = new Uint8Array(33); png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0x07, 0xd0, 0, 0, 0x03, 0x20]);
   assert.deepEqual(imageSize(png), [2000, 800]);
   const gif = new TextEncoder().encode('GIF89a'); const g = new Uint8Array(13); g.set(gif); g.set([0x40, 0x01, 0xf0, 0x00], 6);
@@ -64,10 +69,10 @@ test('images: kept as uploaded, with their own size read from the file', () => {
   const webp = new Uint8Array(30); webp.set(new TextEncoder().encode('RIFF\0\0\0\0WEBPVP8X')); webp.set([0x1f, 0x03, 0, 0xc7, 0, 0], 24);
   assert.deepEqual(imageSize(webp), [800, 200]);
   assert.deepEqual(imageSize(JPG), [0, 0]);
-  const db = openDb(':memory:', { seed: true });
-  const saved = saveMailImage(db, T, png, 'wide', 'me');
+  const db = await openDb(':memory:', { seed: true });
+  const saved = await saveMailImage(db, T, png, 'wide', 'me');
   assert.deepEqual([saved.width, saved.height], [2000, 800]);
-  const back = imagesFor(db, T, `{image:${saved.id}}`).get(saved.id)!;
+  const back = (await imagesFor(db, T, `{image:${saved.id}}`)).get(saved.id)!;
   assert.deepEqual(back.bytes, png, 'bytes are not changed');
 });
 
