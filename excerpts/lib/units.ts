@@ -18,7 +18,11 @@ export const ALL_UNITS: Unit[] = ['mg', 'g', 'kg', 'ml', 'l', 'pc'];
 export const defaultUnit = (f: Form): Unit => (f === 'liquid' ? 'ml' : 'g');
 
 /** Units that can be converted into each other (mg-g-kg, ml-l). A piece stays a piece. */
-export const unitFamily = (u: Unit): Unit[] => (u === 'mg' || u === 'g' || u === 'kg' ? ['mg', 'g', 'kg'] : u === 'ml' || u === 'l' ? ['ml', 'l'] : ['pc']);
+export const unitFamily = (u: Unit, form?: Form): Unit[] => {
+  const fam: Unit[] = u === 'mg' || u === 'g' || u === 'kg' ? ['mg', 'g', 'kg'] : u === 'ml' || u === 'l' ? ['ml', 'l'] : ['pc'];
+  // with the kind known, only its units: a solid g item is weighed in g · kg, never mg
+  return form && UNITS_BY_FORM[form].includes(u) ? fam.filter((x) => UNITS_BY_FORM[form].includes(x)) : fam;
+};
 const FACTOR: Record<Unit, number> = { mg: 0.001, g: 1, kg: 1000, ml: 1, l: 1000, pc: 1 };
 export function convertUnit(qty: number, from: Unit, to: Unit): number {
   if (from === to) return qty;
